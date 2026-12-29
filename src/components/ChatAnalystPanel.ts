@@ -57,6 +57,8 @@ import {
 import { getEventElement } from '@/utils/event-element';
 
 const API_URL = '/api/chat-analyst';
+/** The analyst reads this much of a question; api/chat-analyst.ts drops the rest. */
+const MAX_QUESTION_CHARS = 500;
 const MAX_HISTORY = 20;
 const MAX_HISTORY_MESSAGE_CHARS = 2400;
 let nextOptionsDrawerId = 0;
@@ -370,6 +372,7 @@ export class ChatAnalystPanel extends Panel {
     textarea.className = 'chat-analyst-input panel-input';
     textarea.placeholder = 'Ask the analyst...';
     textarea.rows = 2;
+    textarea.maxLength = MAX_QUESTION_CHARS;
     textarea.setAttribute('aria-label', 'Ask WM Analyst');
     this.inputEl = textarea;
 
@@ -1018,7 +1021,7 @@ export class ChatAnalystPanel extends Panel {
     this.isStreaming = true;
     this.setSendDisabled(true);
 
-    const trimmedQuery = query.trim().slice(0, 500);
+    const trimmedQuery = query.trim().slice(0, MAX_QUESTION_CHARS);
     if (!trimmedQuery) {
       this.isStreaming = false;
       this.setSendDisabled(false);

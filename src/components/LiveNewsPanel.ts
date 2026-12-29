@@ -1,6 +1,8 @@
 import { Panel } from './Panel';
+import { reportOpenFailure } from '@/services/open-failure';
 import { isDesktopRuntime } from '@/services/runtime';
 import { t } from '../services/i18n';
+import { showToast } from '@/utils/toast';
 import { getPanelDisplayName } from '@/services/panel-display-name';
 import { createFocusTrap } from '@/utils/focus-trap';
 import { loadFromStorage, saveToStorage } from '@/utils';
@@ -379,7 +381,7 @@ export class LiveNewsPanel extends Panel {
   }
 
   private saveChannels(): void {
-    saveChannelsToStorage(this.channels);
+    if (!saveChannelsToStorage(this.channels)) showToast(t('dashboardTabs.newTabPanelsNotSaved'));
   }
 
   /** Restart, at the live edge, the stream the viewer had playing when the tab was hidden. */
@@ -641,7 +643,11 @@ export class LiveNewsPanel extends Panel {
 
     import('@/live-channels-window').then(async ({ initLiveChannelsWindow }) => {
       await initLiveChannelsWindow(container);
-    }).catch(console.error);
+    }).catch((error: unknown) => {
+      if (!overlay.isConnected) return;
+      dismiss();
+      reportOpenFailure('live-channels')(error);
+    });
 
     const dismiss = () => {
       focusTrap.deactivate();
