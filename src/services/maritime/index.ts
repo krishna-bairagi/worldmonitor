@@ -7,6 +7,7 @@ import { dataFreshness } from '../data-freshness';
 import { isFeatureAvailable } from '../runtime-config';
 import { startSmartPollLoop, type SmartPollLoopHandle } from '../runtime';
 import { MaritimeServiceClient } from '@/services/generated-rpc-clients';
+import { recordAisSources } from './ais-sources';
 
 const client = new MaritimeServiceClient(getRpcBaseUrl(), { fetch: (...args) => globalThis.fetch(...args) });
 const snapshotBreaker = createCircuitBreaker<GetVesselSnapshotResponse>({ name: 'Maritime Snapshot', cacheTtlMs: 10 * 60 * 1000, persistCache: true });
@@ -105,6 +106,8 @@ interface SnapshotStatus {
   connected: boolean;
   vessels: number;
   messages: number;
+  /** AIS feed ids behind the snapshot; undefined from a legacy/partial payload. */
+  sources?: string[];
 }
 
 interface SnapshotCandidateReport extends AisPositionData {
@@ -134,12 +137,14 @@ let latestStatus: SnapshotStatus = {
   connected: false,
   vessels: 0,
   messages: 0,
+  sources: [],
 };
 
 // ---- Constants ----
 
 const SNAPSHOT_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const SNAPSHOT_STALE_MS = 6 * 60 * 1000;
+const SNAPSHOT_MAX_SERVE_AGE_MS = 15 * 60 * 1000;
 const CALLBACK_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 hours
 const MAX_CALLBACK_TRACKED_VESSELS = 20000;
 
@@ -162,7 +167,19 @@ interface ParsedSnapshot {
   positionsWithheld: boolean;
 }
 
-async function fetchSnapshotPayload(includeCandidates: boolean, signal?: AbortSignal): Promise<ParsedSnapshot | null> {
+function snapshotContentTimestamp(result: GetVesselSnapshotResponse): number {
+  const snapAt = result.snapshot?.snapshotAt;
+  if (typeof snapAt === 'number' && Number.isFinite(snapAt) && snapAt > 0) return snapAt;
+  if (typeof result.fetchedAt === 'number' && Number.isFinite(result.fetchedAt) && result.fetchedAt > 0) return result.fetchedAt;
+  return 0;
+}
+
+function isSnapshotContentFresh(result: GetVesselSnapshotResponse): boolean {
+  const contentAt = snapshotContentTimestamp(result);
+  return contentAt === 0 || Date.now() - contentAt < SNAPSHOT_MAX_SERVE_AGE_MS;
+}
+
+async function fetchSnapshotPayload(includeCandidates: boolean, signal?: AbortSignal, pollId = lastAppliedPollId): Promise<ParsedSnapshot | null> {
   let completed: GetVesselSnapshotResponse | undefined;
   let completedAt: number | null = null;
   const response = await snapshotBreaker.execute(
@@ -181,14 +198,16 @@ async function fetchSnapshotPayload(includeCandidates: boolean, signal?: AbortSi
       // Withheld replies must not poison recovery after switching callers, and
       // position-bearing candidate snapshots carry Cache-Control: no-store so
       // they stay out of persistent IndexedDB storage.
-      shouldCache: (result) => result.dataAvailable && result.snapshot !== undefined && (!includeCandidates || !result.positionsWithheld),
+      shouldCache: (result) => result.dataAvailable && result.snapshot !== undefined && (!includeCandidates || !result.positionsWithheld) && isSnapshotContentFresh(result) && pollId >= lastAppliedPollId,
       evictOnRefreshFailure: includeCandidates,
+      // Otherwise a lost AIS feed leaves the last density zones on the map for good.
+      maxServeAgeMs: SNAPSHOT_MAX_SERVE_AGE_MS,
       persist: !includeCandidates,
     },
   );
 
   const snapshot = response.snapshot;
-  if (!snapshot) return null;
+  if (!snapshot || !isSnapshotContentFresh(response)) return null;
 
   return {
     dataState: !response.dataAvailable || !snapshot.status?.connected
@@ -201,6 +220,7 @@ async function fetchSnapshotPayload(includeCandidates: boolean, signal?: AbortSi
       connected: snapshot.status?.connected ?? false,
       vessels: snapshot.status?.vessels ?? 0,
       messages: snapshot.status?.messages ?? 0,
+      sources: snapshot.status?.sources,
     },
     disruptions: snapshot.disruptions
       .map(toDisruptionEvent)
@@ -287,7 +307,7 @@ async function pollSnapshot(force = false, signal?: AbortSignal): Promise<void> 
   const pollId = ++lastStartedPollId;
   const includeCandidates = shouldIncludeCandidates();
   try {
-    const snapshot = await fetchSnapshotPayload(includeCandidates, signal);
+    const snapshot = await fetchSnapshotPayload(includeCandidates, signal, pollId);
     if (!snapshot) throw new Error('Invalid snapshot payload');
 
     if (pollId > lastAppliedPollId) {
@@ -296,6 +316,7 @@ async function pollSnapshot(force = false, signal?: AbortSignal): Promise<void> 
       latestDensity = snapshot.density;
       latestStatus = snapshot.status;
       lastPollAt = Date.now();
+      recordAisSources(snapshot.status.sources);
     }
 
     if (includeCandidates && pollId > latestCandidateOutcomePollId) {
@@ -326,11 +347,20 @@ async function pollSnapshot(force = false, signal?: AbortSignal): Promise<void> 
       dataFreshness.recordUpdate('ais', itemCount > 0 ? itemCount : latestStatus.vessels);
     }
   } catch {
+    // A cancelled poll says nothing about the feed, so it changes no state.
+    if (signal?.aborted) return;
     if (includeCandidates && pollId > latestCandidateOutcomePollId) {
       latestCandidateOutcomePollId = pollId;
       candidateDataState = { mode: 'unavailable', timestamp: null, offline: snapshotBreaker.getDataState().offline };
     }
-    if (pollId > lastAppliedPollId) latestStatus.connected = false;
+    if (pollId > lastAppliedPollId) {
+      lastAppliedPollId = pollId;
+      latestStatus.connected = false;
+      // The breaker already served its cached copy for as long as that is allowed,
+      // so a failed poll means nothing usable is left.
+      latestDisruptions = [];
+      latestDensity = [];
+    }
   } finally {
     inFlight = false;
   }
@@ -423,6 +453,9 @@ export async function fetchAisSignals(): Promise<{ disruptions: AisDisruptionEve
   if (shouldRefresh) {
     await pollSnapshot(true);
   }
+  // The last arrays outlive a lost feed. Past the staleness budget they are
+  // history, and the caller would stamp them as a fresh update.
+  if (Date.now() - lastPollAt > SNAPSHOT_STALE_MS) return { disruptions: [], density: [] };
 
   return {
     disruptions: latestDisruptions,

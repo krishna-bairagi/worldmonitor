@@ -5,6 +5,7 @@ import { fetchChokepointStatus, refreshChokepointStatusAfterHydration } from '@/
 import { chokepointCoverageWarning, observedChokepointStatus } from '@/services/supply-chain/chokepoint-coverage';
 import { chokepointStatusColor } from '@/services/supply-chain/chokepoint-status-color';
 import { attributionFooterHtml, ATTRIBUTION_FOOTER_CSS } from '@/utils/attribution-footer';
+import { aisCreditsForSources } from '../../shared/ais-source-notices';
 import type { GetChokepointStatusResponse, ChokepointInfo } from '@/generated/client/worldmonitor/supply_chain/v1/service_client';
 import { closestEventTarget } from '@/utils/event-element';
 
@@ -169,6 +170,8 @@ export class ChokepointStripPanel extends Panel {
       sampleLabel: t('components.chokepointStrip.attribution.sampleLabel'),
       updatedAt: this.data.fetchedAt,
       creditName: t('components.chokepointStrip.attribution.creditName'),
+      // The AIS disruption counts above come from these feeds.
+      extraCreditParts: aisCreditsForSources(this.data.aisSources).map((credit) => credit.short),
     }), 'attributionFooterHtml escapes fields and returns shared footer markup');
 
     this.setSafeContent(safeHtml`

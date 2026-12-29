@@ -1,4 +1,4 @@
-import { createTimeoutSignal } from '@/services/timeout-signal';
+import { combineAbortSignals, createTimeoutSignal } from '@/services/timeout-signal';
 /**
  * Standalone channel management window (LIVE panel: add/remove/reorder channels).
  * Loaded when the app is opened with ?live-channels=1 (e.g. from "Manage channels" button).
@@ -52,11 +52,12 @@ function channelInitials(name: string): string {
 const CHANNEL_NAME_MAX_LENGTH = 100;
 const SOURCE_URL_MAX_LENGTH = 2048;
 
-export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise<void> {
+export async function initLiveChannelsWindow(containerEl?: HTMLElement, signal?: AbortSignal): Promise<void> {
   const appEl = containerEl ?? document.getElementById('app');
-  if (!appEl) return;
+  if (!appEl || signal?.aborted) return;
 
   const userCountry = await resolveUserCountryCode();
+  if (signal?.aborted || (containerEl && !containerEl.isConnected)) return;
   const filteredChannels = getFilteredOptionalChannels(userCountry);
   const filteredRegions = getFilteredChannelRegions(userCountry);
   const optionalChannelMap = new Map<string, LiveChannel>();
@@ -117,6 +118,7 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
       e.preventDefault();
     });
 
+    const listenerOpts = signal ? { signal } : undefined;
     document.addEventListener('mousemove', (e) => {
       if (!dragging) return;
       if (!dragStarted) {
@@ -135,11 +137,11 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
       } else {
         target.parentElement?.insertBefore(dragging, target);
       }
-    });
+    }, listenerOpts);
 
     document.addEventListener('mouseup', () => {
       if (!dragging) return;
-      if (dragStarted) {
+      if (dragStarted && !signal?.aborted && listEl.isConnected) {
         dragging.classList.remove('live-news-manage-row-dragging');
         applyOrderFromDom(listEl);
         suppressRowClick = true;
@@ -149,7 +151,12 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
       }
       dragging = null;
       dragStarted = false;
-    });
+    }, listenerOpts);
+
+    signal?.addEventListener('abort', () => {
+      dragging = null;
+      dragStarted = false;
+    }, { once: true });
   }
 
   function renderList(listEl: HTMLElement): void {
@@ -510,7 +517,7 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
     renderList(listEl);
     renderAvailableChannels(listEl);
   };
-  window.addEventListener('storage', onStorage);
+  window.addEventListener('storage', onStorage, signal ? { signal } : undefined);
 
   const sourceHint = document.getElementById('liveChannelsHandleHint');
   const hideSourceHint = () => {
@@ -601,7 +608,9 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
       }
       // Name the video through our oEmbed proxy (YouTube oEmbed has no CORS)
       try {
-        const res = await fetch(toApiUrl(`/api/youtube/live?videoId=${encodeURIComponent(candidate.videoId)}`), { signal: createTimeoutSignal(15_000) });
+        const timeoutSignal = createTimeoutSignal(15_000);
+        const fetchSignal = combineAbortSignals(signal ? [timeoutSignal, signal] : [timeoutSignal]);
+        const res = await fetch(toApiUrl(`/api/youtube/live?videoId=${encodeURIComponent(candidate.videoId)}`), { signal: fetchSignal });
         if (res.ok) {
           const data = await res.json();
           resolvedName = data.channelName || data.title || '';
@@ -611,15 +620,25 @@ export async function initLiveChannelsWindow(containerEl?: HTMLElement): Promise
         addBtn.disabled = false;
         addBtn.textContent = t('components.liveNews.addChannel') ?? 'Add channel';
       }
+      if (signal?.aborted || !listEl.isConnected) return;
     }
     addChannel(customChannelFor(candidate, resolvedName || `Video ${candidate.videoId}`));
   });
 
   let searchDebounce: ReturnType<typeof setTimeout> | null = null;
+  signal?.addEventListener('abort', () => {
+    if (searchDebounce) {
+      clearTimeout(searchDebounce);
+      searchDebounce = null;
+    }
+  }, { once: true });
   const searchInput = document.getElementById('liveChannelsSearch') as HTMLInputElement | null;
   searchInput?.addEventListener('input', (e) => {
     searchQuery = (e.target as HTMLInputElement).value;
     if (searchDebounce) clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(() => renderAvailableChannels(listEl), 150);
+    searchDebounce = setTimeout(() => {
+      if (signal?.aborted || !listEl.isConnected) return;
+      renderAvailableChannels(listEl);
+    }, 150);
   });
 }
