@@ -292,7 +292,7 @@ import {
   reserveD0Prompt,
   type D0PromptReservation,
 } from '@/services/onboarding-prompt';
-import { getClerkToken, isClerkAuthEnabled, isClerkReady, openSignIn } from '@/services/clerk';
+import { getClerkToken, isClerkAuthEnabled, isClerkReady, openSignIn, registerDashboardReloadGuard } from '@/services/clerk';
 import { getLastViewedCountry } from '@/services/soft-wall';
 import { followBeatWithRetry, followCountryWithRetry } from '@/app/soft-wall-controller';
 import type { BeatId } from '../shared/beats';
@@ -309,11 +309,13 @@ import {
   installFollowedCountriesAuthListener,
 } from '@/services/followed-countries';
 import {
+  canResumeCheckoutAfterReload,
   capturePendingCheckoutIntentFromUrl,
   initCheckoutWatchers,
   loadPendingCheckoutIntent,
 } from '@/services/checkout-boot-state';
 import { CheckoutLoadRetryController } from '@/app/checkout-load-retry';
+import { mountTelegramReconnectNotice } from '@/app/telegram-reconnect-notice';
 import {
   clearStoredAnonIdentity,
   getFreshStoredAnonClaimToken,
@@ -394,7 +396,9 @@ export class App {
     openSettings: () => this.state.unifiedSettings?.open(),
     openSignIn: () => this.state.authModal?.open(),
   });
+  private removeDashboardReloadGuard?: () => void;
   private unsubAccountSettingsIntent: (() => void) | null = null;
+  private disposeTelegramNotice: (() => void) | null = null;
 
   private readonly digestTrialIntent = createDigestTrialIntent({
     getAuth: () => {
@@ -591,6 +595,7 @@ export class App {
     // pass. A scroll only needs data for panels entering range for the first
     // time; re-running loaded panels re-fetched their data on every frame.
     if (event?.type === 'resize') this.visiblePanelPrimeFullPass = true;
+    else this.panelLayout.updatePanelLookahead(true);
     if (this.visiblePanelPrimeRaf !== null) return;
     this.visiblePanelPrimeRaf = window.requestAnimationFrame(() => {
       this.visiblePanelPrimeRaf = null;
@@ -607,6 +612,7 @@ export class App {
   };
   private readonly handleConnectivityChange = (): void => {
     this.updateConnectivityUi();
+    this.panelLayout.updatePanelLookahead();
   };
   private readonly handleI18nResourcesLoaded = (ev: Event): void => {
     const language = (ev as CustomEvent<I18nResourcesLoadedDetail>).detail?.language;
@@ -1684,7 +1690,7 @@ export class App {
           const current = loadDisabledFeedList([]);
           const migrated = migrateRegionalFeedRolloutDefaultsV5(
             { [STORAGE_KEYS.disabledFeeds]: JSON.stringify(current) },
-            buildRegionalFeedRolloutMigrationTargets(FREE_MAX_SOURCES, userLang),
+            buildRegionalFeedRolloutMigrationTargets(FREE_MAX_SOURCES, userLang, new Set(current)),
           );
           const updated = JSON.parse(migrated[STORAGE_KEYS.disabledFeeds] as string) as string[];
           if (JSON.stringify(updated) !== JSON.stringify(current)) {
@@ -2654,10 +2660,12 @@ export class App {
     // the first await so a failed init unregisters those tools through destroy().
     this.webMcpController = webMcpController;
 
-    // Take a Business seat invite out of the URL before the map URL sync
-    // rewrites the query string. The accept hook in the auth subscription
-    // reads it from here, including after a sign-up that happens later.
+    // Take URL intents out of the address bar before async boot or map URL
+    // sync rewrites the query string, and before hosted sign-in recovery can
+    // navigate away from this document.
     captureBusinessInviteFromUrl();
+    this.accountSettingsIntent.capture();
+    this.digestTrialIntent.capture();
 
     // Self-hosted installs: ask the sidecar for the desktop-key verdict. Never
     // awaited; a no-op on worldmonitor.app and in the desktop app.
@@ -3123,6 +3131,7 @@ export class App {
                 }),
               );
               assertAccountStillCurrent(userId, operation);
+              this.panelLayout.reloadTeamDashboards();
               showToast(isEnterpriseInvite ? 'You have joined the Enterprise account' : 'Pro seat activated');
             } catch (err) {
               const kind = businessInviteErrorKind(err);
@@ -3280,6 +3289,9 @@ export class App {
     // Correlation engine is constructed lazily at its post-loadAllData run site
     // (Phase 6 below) so its bytes + adapters stay off the eager boot graph (#4486).
     this.eventHandlers.setupUnifiedSettings();
+    this.disposeTelegramNotice = mountTelegramReconnectNotice(this.state.container, () => {
+      void this.state.unifiedSettings?.open('notifications');
+    });
     this.eventHandlers.setupAuthWidget();
     // Capture any ?ref= / ?wm_referral= from the URL into localStorage
     // and strip from the visible URL. Runs BEFORE the pending-checkout
@@ -3308,6 +3320,13 @@ export class App {
     if (captureBillingPortalIntentFromUrl()) {
       void this.resumeBillingPortal(true);
     }
+    // Register the hosted sign-in reload guard only after all URL intents and
+    // checkout watchers are in place, so an early redirect cannot strip params.
+    this.removeDashboardReloadGuard = registerDashboardReloadGuard(() =>
+      this.accountSettingsIntent.canResumeAfterReload()
+      && this.digestTrialIntent.canResumeAfterReload()
+      && canResumeCheckoutAfterReload(),
+    );
 
     // Phase 4: MapLayerHandlers, CountryIntel. SearchManager is lazy-loaded
     // on first CMD+K/search-button open so its modal catalog stays off startup.
@@ -3331,7 +3350,6 @@ export class App {
     // ?settings=account, or an intent stored before a sign-in redirect. It
     // waits for the session (Clerk loads on idle), so act on every auth
     // emission until it opens.
-    this.accountSettingsIntent.capture();
     if (this.accountSettingsIntent.isPending()) {
       this.unsubAccountSettingsIntent = subscribeAuthState(() => {
         if (this.accountSettingsIntent.resume() !== 'opened') return;
@@ -3342,7 +3360,6 @@ export class App {
         });
       });
     }
-    this.digestTrialIntent.capture();
     if (this.digestTrialIntent.isPending()) {
       this.digestTrialD0Reservation = reserveD0Prompt();
       this.unsubDigestTrialIntent = subscribeAuthState(() => {
@@ -4032,7 +4049,10 @@ export class App {
       // Clean up subscriptions, map, AIS, and breaking news
       this.unsubAiFlow?.();
       this.unsubFreeTier?.();
+      this.removeDashboardReloadGuard?.();
+      this.removeDashboardReloadGuard = undefined;
       this.unsubAccountSettingsIntent?.();
+      this.disposeTelegramNotice?.();
       this.unsubDigestTrialIntent?.();
       this.unsubDigestTrialIntent = null;
       this.digestTrialD0Reservation?.release();
